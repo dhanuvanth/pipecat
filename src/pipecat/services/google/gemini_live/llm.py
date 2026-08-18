@@ -57,6 +57,8 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    UserMuteStartedFrame,
+    UserMuteStoppedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -893,6 +895,16 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         elif isinstance(frame, UserStoppedSpeakingFrame):
             await self._handle_user_stopped_speaking(frame)
             await self.push_frame(frame, direction)
+        elif isinstance(frame, UserMuteStartedFrame):
+            # The user is muted (e.g. bot is speaking and the node doesn't
+            # allow interruption). Stop sending user audio to Gemini so the
+            # model can't be barged-in on. This is what actually enforces
+            # allow_interrupt=False for realtime providers.
+            self._audio_input_paused = True
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, UserMuteStoppedFrame):
+            self._audio_input_paused = False
+            await self.push_frame(frame, direction)
         elif isinstance(frame, BotStartedSpeakingFrame):
             # Ignore this frame. Use the serverContent API message instead
             await self.push_frame(frame, direction)
@@ -1342,7 +1354,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
                 while True:
                     try:
-                        turn = self._session.receive()
+                        turn = session.receive()
                         async for message in turn:
                             # Reset failure counter if connection has been stable
                             self._check_and_reset_failure_counter()
