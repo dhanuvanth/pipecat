@@ -654,6 +654,12 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # Session resumption
         self._session_resumption_handle: str | None = None
 
+        # Dograh (FIX B): an end frame deferred by the engine while the bot is
+        # mid-turn on gemini-3.x (function-call result must land before the
+        # session is torn down). Released after pending function calls run
+        # when the turn ends, or by the deferral timeout.
+        self._pending_end_frame_after_turn = None
+
         # Bookkeeping for ending gracefully (i.e. after the bot is finished)
         self._end_frame_pending_bot_turn_finished: EndFrame | None = None
         self._end_frame_deferral_timeout_task: asyncio.Task | None = None
@@ -1120,7 +1126,24 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             await self._release_deferred_end_frame()
 
     async def _release_deferred_end_frame(self):
-        """Release a deferred EndFrame and cancel the deferral timeout."""
+        """Release a deferred EndFrame and cancel the deferral timeout.
+
+        Dograh note: when the engine defers an end frame mid-bot-turn (FIX B),
+        a different frame (``_pending_end_frame_after_turn``) may be armed
+        while ``_end_frame_pending_bot_turn_finished`` stays None. In that
+        case the end frame is queued AFTER the pending function calls run —
+        on gemini-3.x the function-call result must reach the model and re-kick
+        inference before the session is torn down, or the new session never
+        continues and the run stalls.
+        """
+        if self._pending_end_frame_after_turn is not None:
+            self._cancel_end_frame_deferral_timeout()
+            self._bot_is_responding = False
+            frame = self._pending_end_frame_after_turn
+            self._pending_end_frame_after_turn = None
+            await self._run_pending_function_calls()
+            await self.queue_frame(frame)
+            return
         if self._end_frame_pending_bot_turn_finished:
             self._cancel_end_frame_deferral_timeout()
             self._bot_is_responding = False
@@ -1499,6 +1522,12 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             if not preserve_pending_end_frame:
                 self._cancel_end_frame_deferral_timeout()
                 self._end_frame_pending_bot_turn_finished = None
+            # NOTE: _pending_end_frame_after_turn (Dograh FIX B) is
+            # intentionally NOT cleared here — it is engine-level state that
+            # must survive reconnects so the deferred end frame is still
+            # released when the turn ends (release happens in Dograh's
+            # _set_bot_is_responding drain, which itself triggers this
+            # disconnect during its reconnect).
             if self._session:
                 await self._session.close()
                 self._session = None

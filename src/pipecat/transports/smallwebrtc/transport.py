@@ -246,6 +246,15 @@ class SmallWebRTCClient:
         self._video_input_track: VideoStreamTrack | None = None
         self._screen_video_track: VideoStreamTrack | None = None
 
+        # Set once the audio output track is created inside
+        # _handle_client_connected(). write_audio_frame() waits on this for a
+        # bounded window so the very first audio frames (which Gemini Live can
+        # emit as soon as the session connects, before the WebRTC SDP/ICE handshake
+        # finishes and the output track replaces the placeholder) are not dropped —
+        # previously those opening frames failed write and produced the
+        # "Failed to write audio frame" log + clipped first words.
+        self._audio_output_ready = asyncio.Event()
+
         self._params = None
         self._audio_in_channels = None
         self._in_sample_rate = None
@@ -463,6 +472,19 @@ class SmallWebRTCClient:
         Returns:
             True if the audio frame was written successfully, False otherwise.
         """
+        # The output track is only installed after the WebRTC SDP/ICE handshake
+        # completes. Gemini Live can start streaming audio as soon as *its* live
+        # session connects, which races this handshake at call start — historically
+        # the opening frames hit a `None` track / not-yet-sendable connection and
+        # got dropped ("Failed to write audio frame" + clipped first words). Wait a
+        # short bounded window for the output track to come up before giving up.
+        if not self._audio_output_track:
+            try:
+                await asyncio.wait_for(self._audio_output_ready.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Audio output track not ready within 2s; dropping audio frame."
+                )
         if self._can_send() and self._audio_output_track:
             await self._audio_output_track.add_audio_bytes(frame.audio)
             return True
@@ -557,6 +579,9 @@ class SmallWebRTCClient:
                 auto_silence=self._params.audio_out_auto_silence,
             )
             self._webrtc_connection.replace_audio_track(self._audio_output_track)
+            # The output track is now installed and sendable; unblock any
+            # write_audio_frame() callers waiting on output-track readiness.
+            self._audio_output_ready.set()
 
         if self._params.video_out_enabled:
             self._video_output_track = RawVideoTrack(
@@ -573,6 +598,9 @@ class SmallWebRTCClient:
         self._screen_video_track = None
         self._audio_output_track = None
         self._video_output_track = None
+        # Re-arm so the next write_audio_frame() re-waits for the track on the
+        # subsequent (re)connect rather than writing into a torn-down connection.
+        self._audio_output_ready.clear()
 
     async def _handle_client_closed(self):
         """Handle client connection closure."""

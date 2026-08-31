@@ -42,7 +42,7 @@ class SOXRStreamAudioResampler(BaseAudioResampler):
         self,
         *,
         quality: SoxrQuality = "VHQ",
-        clear_after_secs: float | None = 0.2,
+        clear_after_secs: float | None = 2.0,
         **kwargs,
     ):
         """Initialize the resampler.
