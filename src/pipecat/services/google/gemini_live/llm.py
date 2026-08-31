@@ -611,6 +611,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         self._disconnecting = False
         self._run_llm_when_session_ready = False
+        # One-time-per-reconnect flag so silent drops of audio/text/video/tool
+        # results while the session is not ready (see pipecat #5465) become
+        # diagnosable instead of vanishing silently. Reset on session ready.
+        self._logged_session_not_ready = False
 
         self._user_is_speaking = False
         self._bot_is_responding = False
@@ -1561,6 +1565,25 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 frame.vad_params.start_secs + AUTOSIZED_USER_AUDIO_PREROLL_MARGIN_SECS
             )
 
+    def _log_session_not_ready_once(self, modality: str):
+        """Log (once per reconnect cycle) that a frame was dropped because the
+        Gemini Live session is not ready.
+
+        Mirrors the visibility goal of pipecat #5465: while the service is
+        reconnecting, audio/text/video/tool-result frames are silently dropped
+        by the guards in the send methods. Without this, a reconnect that
+        swallows the bot's audio is indistinguishable from a quiet model. We log
+        once per modality per reconnect so the drop is diagnosable without
+        spamming the log at frame rate.
+        """
+        if not self._logged_session_not_ready:
+            self._logged_session_not_ready = True
+            logger.warning(
+                f"{self}: dropping {modality} frame — Gemini Live session not ready "
+                f"(reconnecting). session={self._session is not None} "
+                f"ready_for_realtime_input={self._ready_for_realtime_input}"
+            )
+
     async def _send_user_audio(self, frame):
         """Stream user audio to Gemini Live.
 
@@ -1580,6 +1603,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             or not self._session
             or not self._ready_for_realtime_input
         ):
+            if not self._session or not self._ready_for_realtime_input:
+                self._log_session_not_ready_once("audio")
             return
 
         # Send all audio in server-VAD mode, or in local-VAD mode if we're
@@ -1634,6 +1659,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             text: The text to send as user input.
         """
         if self._disconnecting or not self._session or not self._ready_for_realtime_input:
+            if not self._session or not self._ready_for_realtime_input:
+                self._log_session_not_ready_once("text")
             return
 
         try:
@@ -1649,6 +1676,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             or not self._session
             or not self._ready_for_realtime_input
         ):
+            if not self._session or not self._ready_for_realtime_input:
+                self._log_session_not_ready_once("video")
             return
 
         now = time.time()
@@ -1817,6 +1846,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     ) -> bool:
         """Send tool result back to the API."""
         if self._disconnecting or not self._session:
+            if not self._session:
+                self._log_session_not_ready_once("tool_result")
             logger.debug(
                 f"{self}: queueing tool result for tool_call_id={tool_call_id} until session is ready"
             )
@@ -1854,6 +1885,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     async def _handle_session_ready(self, session: AsyncSession):
         """Handle the session being ready."""
         self._session = session
+        self._logged_session_not_ready = False
         if self._run_llm_when_session_ready:
             # Initial connection: context arrived before session was ready.
             self._run_llm_when_session_ready = False

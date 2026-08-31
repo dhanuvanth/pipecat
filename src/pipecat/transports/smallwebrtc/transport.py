@@ -148,6 +148,14 @@ class RawAudioTrack(AudioStreamTrack):
             wait = self._start + (self._timestamp / self._sample_rate) - time.time()
             if wait > 0:
                 await asyncio.sleep(wait)
+            elif wait < -0.05:
+                # We are ahead of real-time (a backlog has accumulated, e.g. Gemini
+                # delivered audio in a burst). Draining the whole queue instantly
+                # turns the burst into rapid-fire playback that sounds choppy/robotic
+                # in the browser even though the server-side recording is clean.
+                # Cap the catch-up: sleep a small floor per chunk so the backlog is
+                # paced back toward real-time instead of being dumped at once.
+                await asyncio.sleep(0.005)
 
         if not self._chunk_queue:
             if self._auto_silence:
